@@ -62,12 +62,20 @@
 --   compressor_input_w, compressor_rps  electrical input at that speed;
 --                                        both, or nothing is estimated
 --   carnot_fraction (0.5), max_cop (6)  the COP model, as Core's planner
+--   cop_const, cop_per_outdoor_k,       a measured COP in place of the
+--   cop_per_outlet_k                     Carnot share: const + outdoor x
+--                                        per_outdoor_k + outlet x
+--                                        per_outlet_k; all three, or none
 --   house_heat_w_per_k, house_ref_c     house_heat_w = w_per_k x (flow -
 --                                        ref_c); both, or it is not emitted
 --   Measured on an EcoZenith i255 with an EcoAir 610M, 2026-11-17: the house
 --   load rose about 33 W per rps over a week, so compressor_input_w 2640 at
 --   compressor_rps 80, which the 610M data sheet (2.2-2.4 kW at full speed)
 --   agrees with within the noise.
+--   EcoAir 610M COP from its Heat Pump Keymark test points, as fitted by
+--   FZJ's hplib (mean error 5.8 %): cop_const 7.24, cop_per_outdoor_k 0.137,
+--   cop_per_outlet_k -0.0869. The points span -10 to 12 °C outdoors and
+--   35 to 55 °C water; outside them it is a straight-line guess.
 --
 -- SETUP ON THE PUMP
 --   Display menu Installer/Define/Remote control: define "Modbus TCP". CTC
@@ -91,7 +99,7 @@ DRIVER = {
   id           = "ctc_ecozenith",
   name         = "CTC EcoZenith i250/i255",
   manufacturer = "CTC",
-  version      = "0.2.0",
+  version      = "0.2.1",
   protocols    = { "modbus" },
   capabilities = { "heatpump" },
   read_only    = true,
@@ -278,7 +286,9 @@ end
 --
 -- COP is the same model as FTW's planner: a share of the ideal COP between
 -- the outdoor air and the pump's outlet plus 5 K, capped at max_cop and
--- never below 1. Every value is an estimate; the pump measures none of them.
+-- never below 1. With cop_const and its two slopes it is that straight line
+-- instead, under the same bounds. Every value is an estimate; the pump
+-- measures none of them.
 -------------------------------------------------------------------------------
 local SINK_APPROACH_K = 5
 local SPACE_STATUS = { [1] = true, [3] = true, [4] = true, [8] = true }
@@ -286,11 +296,15 @@ local ADD_STATUS   = { [2] = true, [3] = true, [4] = true, [8] = true }
 local DHW_STATUS   = { [0] = true, [5] = true }
 local HP_DEFROST, HP_CHARGE_DHW = 4, 33
 
-local rating = nil -- { input_w, rps, carnot, max_cop }
+local rating = nil -- { input_w, rps, carnot, max_cop, fit }
 local house = nil  -- { w_per_k, ref_c }
 
-local function cop(outdoor_c, outlet_c, carnot, max_cop)
+local function cop(outdoor_c, outlet_c, carnot, max_cop, fit)
     if outdoor_c == nil or outlet_c == nil then return nil end
+    if fit then
+        local c = fit.const + fit.outdoor * outdoor_c + fit.outlet * outlet_c
+        return math.max(1, math.min(max_cop, c))
+    end
     local sink = outlet_c + SINK_APPROACH_K + 273.15
     local lift = sink - (outdoor_c + 273.15)
     if lift <= 1 then return max_cop end
@@ -305,7 +319,7 @@ local function estimate(r)
     host.emit_metric("hp_power_w", comp_w + imm_w, "W")
     if r.status == nil or r.hp_status == nil then return end
 
-    local c = cop(r.outdoor, r.outlet, rating.carnot, rating.max_cop)
+    local c = cop(r.outdoor, r.outlet, rating.carnot, rating.max_cop, rating.fit)
     local comp_heat = 0
     if comp_w > 0 then
         if c == nil then return end
@@ -335,7 +349,14 @@ function driver_init(config)
         local max_cop = tonumber(config.max_cop) or 6
         if carnot <= 0 or carnot > 1 then carnot = 0.5 end
         if max_cop < 1 then max_cop = 6 end
-        rating = { input_w = input_w, rps = ref_rps, carnot = carnot, max_cop = max_cop }
+        local fit = nil
+        local fc, fo, fl = tonumber(config.cop_const), tonumber(config.cop_per_outdoor_k), tonumber(config.cop_per_outlet_k)
+        if fc and fo and fl and fc > 0 then
+            fit = { const = fc, outdoor = fo, outlet = fl }
+        elseif config.cop_const ~= nil or config.cop_per_outdoor_k ~= nil or config.cop_per_outlet_k ~= nil then
+            host.log("warn", "CTC: cop_const, cop_per_outdoor_k and cop_per_outlet_k go together; using carnot_fraction")
+        end
+        rating = { input_w = input_w, rps = ref_rps, carnot = carnot, max_cop = max_cop, fit = fit }
     elseif config.compressor_input_w ~= nil or config.compressor_rps ~= nil then
         host.log("warn", "CTC: compressor_input_w and compressor_rps must both be above 0; no power is estimated")
     end

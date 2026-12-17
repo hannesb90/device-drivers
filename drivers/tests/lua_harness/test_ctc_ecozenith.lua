@@ -126,6 +126,24 @@ expect("dhw_heat_w", comp * cop + 3000, "W")
 i255({ [62193] = 523, [62017] = 4 }, nil, RATED)
 expect("space_heat_w", 0, "W")
 
+-- A measured COP line replaces the Carnot share: the EcoAir 610M's
+-- Keymark fit at 4.0 °C outdoors and 31.1 °C out of the pump.
+local FIT = { compressor_input_w = 2640, compressor_rps = 80, carnot_fraction = 0.45,
+              cop_const = 7.24, cop_per_outdoor_k = 0.137, cop_per_outlet_k = -0.0869 }
+local fit_cop = 7.24 + 0.137 * 4.0 - 0.0869 * 31.1
+i255({ [62193] = 523 }, nil, FIT)
+expect("hp_cop_estimate", fit_cop)
+expect("space_heat_w", comp * fit_cop, "W")
+
+-- The line is held between 1 and max_cop.
+i255({ [62193] = 523 }, nil, { compressor_input_w = 2640, compressor_rps = 80, max_cop = 4,
+       cop_const = 7.24, cop_per_outdoor_k = 0.137, cop_per_outlet_k = -0.0869 })
+expect("hp_cop_estimate", 4)
+
+-- Part of the line falls back to the Carnot share.
+i255({ [62193] = 523 }, nil, { compressor_input_w = 2640, compressor_rps = 80, carnot_fraction = 0.45, cop_const = 7.24 })
+expect("hp_cop_estimate", cop)
+
 -- Half a rating estimates nothing.
 i255({ [62193] = 523 }, nil, { compressor_input_w = 2640 })
 absent("hp_power_w")
